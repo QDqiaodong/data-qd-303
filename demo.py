@@ -21,10 +21,10 @@ def serve(path):
             worker.join()
 
 
-def request(port, method, body=None, headers=None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+def request(port, method, body=None, headers=None, path='/config/relay'):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
     try:
-        conn.request(method, '/config/relay', body, headers or {})
+        conn.request(method, path, body, headers or {})
         response = conn.getresponse()
         return response.status, response.getheader('ETag'), response.read()
     finally:
