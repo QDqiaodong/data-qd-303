@@ -23,14 +23,89 @@ httpd = ThreadingHTTPServer(('127.0.0.1', 0), handler(catalog))
 ## 运行测试与演示
 
 ```sh
-python3 -B -m unittest -v          # 一条命令运行旧回归 + 新增验收测试（共 10 个）
+python3 -B -m unittest -v          # 旧回归 + 发布/视图验收 + 在线迁移验收（共 16 个）
 python3 -B demo.py                  # 原有的并发条件写演示
 python3 -B example.py               # 最小可运行的发布/读视图/关闭/重试示例
+python3 -B moving_example.py        # 最小可运行的在线迁移示例
 python3 -B acceptance_demo.py       # 三条验收场景的实际输出与 tracemalloc 峰值
 ```
 
 `test_acceptance.py` 用真实回环服务覆盖任务的全部验收场景，包括
 24 × 64 KiB 依赖链下的 tracemalloc 峰值断言（窗口峰值增量 < 1 MiB）。
+`test_moving_origin.py` 覆盖在线迁移：目标被独立连接锁住时源端继续确认写入、
+`promote()` 的耗时与 `/proc/self/io` 上限、交接点精确一次、源目录离线后旧视图
+与重启行为，以及目标库用 `demo.serve(target)` 独立承接读写。
+
+## 在线迁移到另一块本地盘
+
+`moving_origin.MovingOrigin(source, control_dir)` 在**同一个回环 HTTP 服务**里
+保留全部原有路由（`GET/PUT /config`、`POST /releases`、`/views`），并增加两个
+串行运维入口。源库会切到 WAL，使迁移用的长读快照从不阻塞业务写；自动检查点由
+迁移代码控制，基线用普通文件读写复制（因此计入 `/proc/self/io` 的
+`rchar`/`wchar`），目标库最终回到普通 rollback 日志，成为无 sidecar 的独立库。
+
+```python
+from moving_origin import MovingOrigin, MoveError
+
+with MovingOrigin('old-disk/config.db', 'move-control') as origin:
+    # origin.port 是回环端口；HTTP 客户端可以继续并行读写。
+    origin.prepare('new-disk/config.db')        # 在线复制基线 + 增量追平
+    # ……期间普通 PUT 与成组发布照常由当前活动库确认……
+    try:
+        new_path = origin.promote()             # 明确交接点，切换到目标
+    except MoveError as error:
+        if error.reason == 'not_ready':         # 剩余工作过多
+            origin.prepare('new-disk/config.db')  # 同一目标再准备一次
+            new_path = origin.promote()
+        elif error.reason == 'target_unavailable':
+            ...  # 目标缺失/打不开/被别的连接锁住；源仍是唯一活动库，可重试
+```
+
+要点：
+
+- **何时再次 `prepare()`**：`prepare()` 可以对同一 `target` 反复调用，补齐上次
+  以来新确认的写入；若 `promote()` 返回 `MoveError(reason='not_ready')`，说明
+  剩余差异超过快速切换预算，再 `prepare()` 一次后重试即可。目标损坏（属于本次
+  迁移的文件）会在下次 `prepare()` 时从头重建；非本次迁移的既有文件一律拒绝并
+  原样保留。
+- **目标故障不影响源端写入**：准备期间目标被独立 SQLite 连接锁住或不可写时，
+  能在源库完成的 PUT/组发布既不会失败也不会等待目标解锁；`promote()` 快速返回
+  `target_unavailable`，源继续是唯一活动库，已确认写入可读、新写入仍可确认。
+- **交接点与精确一次**：`promote()` 在一把写锁内刷新快照、只追平剩余的小差异、
+  校验版本/正文长度/发布 ID 一致后翻转活动路径。此前在源确认的写入完整进入目标，
+  此后新写入由目标确认；正在等待锁的请求在某一个活动库按生效状态完整执行一次。
+  成功组发布的原始请求字节在目标上仍取回原回执，版本不再前进。
+- **视图**：已打开的视图固定在打开时的库文件上，服务关闭前即使源目录已离线也
+  能继续读到原正文；服务关闭重开后旧视图 ID 按原契约失效（404）。
+- **何时可以回收源目录**：仅当 `promote()` 已成功返回目标路径，并且服务已关闭
+  或已用同一 `control_dir` 重新打开（状态文件记录活动库为目标，即使最初的
+  `source` 路径已不存在也会直接用目标启动）。未切换就关闭再重开时，源仍是活动
+  库，可以重新准备。`control_dir` 是独立运维目录，回收源盘后仍需可访问。
+- 成功后的目标是一份可用原 `demo.serve(target)` 独立承接读写的普通 SQLite 库。
+
+### 最小迁移示例（完整可运行版本见 `moving_example.py`）
+
+```python
+import tempfile
+from pathlib import Path
+from moving_origin import MovingOrigin, MoveError
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    source, control = root / 'old' / 'config.db', root / 'control'
+    target = root / 'new' / 'config.db'
+    source.parent.mkdir(); target.parent.mkdir()
+
+    with MovingOrigin(source, control) as origin:
+        origin.prepare(target)          # 业务写入在此期间持续被确认
+        try:
+            new_path = origin.promote()  # 短停顿的明确交接点
+        except MoveError as error:
+            assert error.reason == 'not_ready'
+            origin.prepare(target)       # 再追平一次
+            new_path = origin.promote()
+    # promote 成功并停服/重开后，才能回收源目录；control_dir 保留到迁移结束。
+```
 
 ## 最小可运行示例
 
